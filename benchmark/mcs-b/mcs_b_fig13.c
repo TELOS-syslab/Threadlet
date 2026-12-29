@@ -3,11 +3,14 @@
 #include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #define NUM_CPUS 4
@@ -57,12 +60,40 @@ static atomic_uint_fast64_t g_park_events;
 static atomic_uint_fast64_t g_wake_syscalls;
 static int g_worker_completed[MAX_WORKERS];
 
+static int g_use_rdcycle = 0;
+static sigjmp_buf g_rdcycle_probe_jmp;
+
+static void rdcycle_sigill_handler(int sig)
+{
+    (void)sig;
+    siglongjmp(g_rdcycle_probe_jmp, 1);
+}
+
 static inline uint64_t rdcycle(void)
 {
     uint64_t value;
 
     __asm__ volatile("rdcycle %0" : "=r"(value));
     return value;
+}
+
+static void probe_rdcycle(void)
+{
+    struct sigaction sa = {0}, old_sa = {0};
+
+    sa.sa_handler = rdcycle_sigill_handler;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGILL, &sa, &old_sa) != 0) {
+        g_use_rdcycle = 0;
+        return;
+    }
+    if (sigsetjmp(g_rdcycle_probe_jmp, 1) == 0) {
+        (void)rdcycle();
+        g_use_rdcycle = 1;
+    } else {
+        g_use_rdcycle = 0;
+    }
+    sigaction(SIGILL, &old_sa, NULL);
 }
 
 static inline uint64_t rdtime(void)
@@ -73,12 +104,28 @@ static inline uint64_t rdtime(void)
     return value;
 }
 
+static inline uint64_t monotonic_ns(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
 static void busy_wait_cycles(uint64_t cycles)
 {
-    uint64_t start = rdcycle();
+    if (g_use_rdcycle) {
+        uint64_t start = rdcycle();
 
-    while (rdcycle() - start < cycles) {
-        __asm__ volatile("nop");
+        while (rdcycle() - start < cycles) {
+            __asm__ volatile("nop");
+        }
+    } else {
+        uint64_t start = monotonic_ns();
+
+        while (monotonic_ns() - start < cycles) {
+            __asm__ volatile("nop");
+        }
     }
 }
 
@@ -254,6 +301,8 @@ int main(int argc, char **argv)
     int completed_workers = 0;
     int i;
     int status_ok = 1;
+
+    probe_rdcycle();
 
     if (argc != 3 ||
         !parse_bounded_int(argv[1], 1, MAX_THREADS_PER_CPU,
